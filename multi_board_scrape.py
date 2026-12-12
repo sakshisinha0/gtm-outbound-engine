@@ -2,62 +2,51 @@
 """
 Multi-board job scraper for the GTM Outbound Engine.
 
-Pulls jobs that match icp_config.json from several job boards and writes one CSV
+Pulls jobs that match the ICP in job_filter.py from several job boards and writes one CSV
 with the columns: job board, title, company name, job link, company domain.
 
-  hiringcafe  Browser scrape with Playwright (the site renders in JavaScript).
-              The company domain comes straight from the job card.
-  himalayas   Public API. No domain in the data, so that column is left blank.
+  hiringcafe  Fetched with curl_cffi (impersonates Chrome, so no browser or security
+              check). The jobs and company domain come from the page's embedded JSON.
+  himalayas   Public API. No domain in the data, so it comes from the name lookup.
   yc          Work at a Startup. The domain comes from the company's YC page.
+  linkedin    Public guest search (no login). Domain comes from the name lookup.
 
-Filtering (title include/exclude, locations, max age) reuses job_signals.py, so the
-rules are the same as the rest of the pipeline. Blank domains can be filled with
-company_domains.py afterwards.
+Search terms come from SEARCH_KEYWORDS in job_filter.py (broad on purpose). Results are
+then narrowed by job_filter.keep() (title, description score, location, experience)
+and MAX_AGE_DAYS. Jobs whose board gives no company
+domain get one from a free company-name lookup (Clearbit autocomplete), accepted only
+when the result's name exactly matches the company; otherwise the domain stays blank.
 
-Setup (HiringCafe only):
-    pip install playwright
-    playwright install chromium
+Setup:
+    pip install curl_cffi
 
 Usage:
-    python3 multi_board_scrape.py
-    python3 multi_board_scrape.py --boards hiringcafe,yc
-    python3 multi_board_scrape.py --config icp_config.json --out board_jobs.csv --headed
+    python multi_board_scrape.py
+    python multi_board_scrape.py --boards hiringcafe,yc
+    python multi_board_scrape.py --out board_jobs.csv
 """
 
 import argparse
 import csv
+import html
 import json
+import re
 import sys
+import time
 import urllib.parse
 from datetime import datetime, timezone
 
+from curl_cffi import requests as curl_requests
+
 import company_domains
+import job_filter
 import job_signals
 
-BOARDS = ["hiringcafe", "himalayas", "yc"]
+BOARDS = ["hiringcafe", "himalayas", "yc", "linkedin"]
 CSV_COLUMNS = ["job board", "title", "company name", "job link", "company domain"]
 
-HIRINGCAFE_NAV_TIMEOUT_MS = 45000
-HIRINGCAFE_CARD_TIMEOUT_MS = 20000
-HIRINGCAFE_SCROLLS = 4
-WORKPLACES = {"remote", "hybrid", "onsite", "field"}
-
-# Runs in the page: one dict per job card.
-HIRINGCAFE_CARD_JS = """cards => cards.map(c => {
-  const job = c.querySelector('a[href*="/job/"]');
-  const org = c.querySelector('a[href*="/org/"]');
-  return {
-    title: c.querySelector('span.font-bold')?.innerText || '',
-    company: c.querySelector('img')?.alt || '',
-    link: job?.href || '',
-    domain: org ? new URL(org.href).pathname.split('/org/')[1] : '',
-    lines: c.innerText.split('\\n').map(s => s.trim()).filter(Boolean),
-  };
-})"""
-
-
 # ---------------------------------------------------------------------------
-# Board: HiringCafe (Playwright)
+# Board: HiringCafe (curl_cffi)
 # ---------------------------------------------------------------------------
 
 def hiringcafe_url(keyword, max_age_days):
@@ -66,50 +55,104 @@ def hiringcafe_url(keyword, max_age_days):
     return "https://hiringcafe.com/classic?searchState=" + urllib.parse.quote(state)
 
 
-def normalize_hiringcafe(card):
-    """Card text reads: age, title, location, workplace, ..."""
-    lines = card["lines"]
-    after = lines[lines.index(card["title"]) + 1:] if card["title"] in lines else []
-    location = after[0] if after else ""
-    workplace = next((l.lower() for l in after[:3] if l.lower() in WORKPLACES), "")
-    return {
-        "board": "HiringCafe",
-        "company": card["company"],
-        "title": card["title"],
-        "location": location,
-        "workplace": workplace,
-        "date": None,  # the search is already limited to the max age
-        "url": card["link"],
-        "domain": card["domain"],
-        "description": "",
-    }
+def fetch_hiringcafe(url):
+    """Fetch with a real Chrome TLS fingerprint, which gets past Cloudflare without a browser."""
+    return curl_requests.get(url, impersonate="chrome", timeout=30).text
 
 
-def pull_hiringcafe(keywords, max_age_days, headed=False):
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return [], ["hiringcafe: playwright not installed (pip install playwright && "
-                    "playwright install chromium)"]
+def normalize_hiringcafe(page_html):
+    """The search page embeds its jobs as JSON in __NEXT_DATA__ (server-side rendered)."""
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page_html, re.S)
+    if not m:
+        raise ValueError("no __NEXT_DATA__ found (security check or page format changed)")
+    hits = json.loads(m.group(1))["props"]["pageProps"].get("ssrHits", [])
+    jobs = []
+    for hit in hits:
+        info = hit.get("job_information") or {}
+        data = hit.get("v5_processed_job_data") or {}
+        company = hit.get("enriched_company_data") or {}
+        jobs.append({
+            "board": "HiringCafe",
+            "company": company.get("name") or data.get("company_name") or "",
+            "title": info.get("title") or data.get("core_job_title") or "",
+            "location": data.get("formatted_workplace_location") or "",
+            "workplace": (data.get("workplace_type") or "").lower(),
+            "date": None,  # estimated_publish_date can predate the search window; the search itself is limited to the max age
+            "url": f"https://hiringcafe.com/job/{hit['requisition_id']}" if hit.get("requisition_id") else "",
+            "domain": domain_of(company.get("homepage_uri") or data.get("company_website") or ""),
+            # HiringCafe has no full job text; its extracted summary and tool list stand in for it
+            "description": " ".join([data.get("requirements_summary") or "",
+                                     *(data.get("technical_tools") or []),
+                                     *(data.get("role_activities") or [])]),
+        })
+    return jobs
 
+
+def pull_hiringcafe(keywords, max_age_days, fetch=fetch_hiringcafe):
     jobs, errors = [], []
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not headed)
-        page = browser.new_page()
-        for keyword in keywords:
+    for keyword in keywords:
+        try:
+            job_signals.pause(job_signals.fetch_text)
+            jobs.extend(normalize_hiringcafe(fetch(hiringcafe_url(keyword, max_age_days))))
+        except Exception as e:  # one bad keyword shouldn't stop the run
+            errors.append(f"hiringcafe '{keyword}': {e}")
+    return jobs, errors
+
+
+# ---------------------------------------------------------------------------
+# Board: LinkedIn (public guest search, no login)
+# ---------------------------------------------------------------------------
+
+LINKEDIN_PAGE_SIZE = 25
+LINKEDIN_MAX_PAGES = 2
+
+
+def linkedin_url(keyword, max_age_days, start):
+    query = urllib.parse.urlencode({"keywords": keyword, "location": "Worldwide",
+                                    "f_TPR": f"r{max_age_days * 86400}", "start": start})
+    return f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?{query}"
+
+
+def _linkedin_text(card, cls):
+    m = re.search(rf'class="[^"]*{cls}[^"]*"[^>]*>([\s\S]*?)</(?:h3|h4|span|a)>', card)
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(m.group(1)))).strip() if m else ""
+
+
+def normalize_linkedin(page_html):
+    """The guest endpoint returns an HTML fragment with one <li> per job."""
+    jobs = []
+    for card in page_html.split("<li>")[1:]:
+        m = (re.search(r'class="base-card__full-link[^"]*"[^>]*href="([^"]+)"', card)
+             or re.search(r'href="([^"]+)"[^>]*class="base-card__full-link', card))
+        d = re.search(r'<time[^>]*datetime="([^"]+)"', card)
+        jobs.append({
+            "board": "LinkedIn",
+            "company": _linkedin_text(card, "base-search-card__subtitle"),
+            "title": _linkedin_text(card, "base-search-card__title"),
+            "location": _linkedin_text(card, "job-search-card__location"),
+            "workplace": "",
+            "date": job_signals.parse_date(d.group(1)) if d else None,
+            "url": html.unescape(m.group(1)).split("?")[0] if m else "",
+            "domain": "",
+            "description": "",
+        })
+    return jobs
+
+
+def pull_linkedin(keywords, max_age_days):
+    jobs, errors = [], []
+    for keyword in keywords:
+        for page in range(LINKEDIN_MAX_PAGES):
             try:
-                page.goto(hiringcafe_url(keyword, max_age_days),
-                          wait_until="domcontentloaded", timeout=HIRINGCAFE_NAV_TIMEOUT_MS)
-                page.wait_for_selector("[data-quick-job-card]",
-                                       timeout=HIRINGCAFE_CARD_TIMEOUT_MS)
-                for _ in range(HIRINGCAFE_SCROLLS):  # cards load as you scroll
-                    page.mouse.wheel(0, 4000)
-                    page.wait_for_timeout(1000)
-                cards = page.eval_on_selector_all("[data-quick-job-card]", HIRINGCAFE_CARD_JS)
-                jobs.extend(normalize_hiringcafe(c) for c in cards if c["link"])
-            except Exception as e:  # one bad keyword shouldn't stop the run
-                errors.append(f"hiringcafe '{keyword}': {str(e).splitlines()[0]}")
-        browser.close()
+                job_signals.pause(job_signals.fetch_text)
+                batch = normalize_linkedin(job_signals.fetch_text(
+                    linkedin_url(keyword, max_age_days, page * LINKEDIN_PAGE_SIZE)))
+            except Exception as e:  # LinkedIn rate-limits with HTTP 429
+                errors.append(f"linkedin '{keyword}' page {page + 1}: {e}")
+                break
+            if not batch:
+                break
+            jobs.extend(batch)
     return jobs, errors
 
 
@@ -118,23 +161,58 @@ def pull_hiringcafe(keywords, max_age_days, headed=False):
 # ---------------------------------------------------------------------------
 
 def with_board(jobs, board):
-    return [{**j, "board": board, "domain": ""} for j in jobs]
+    # YC's "description" is just the company one-liner, not job text, so don't score it
+    return [{**j, "board": board, "domain": "", **({"description": ""} if board == "Y Combinator" else {})}
+            for j in jobs]
 
 
 def fill_yc_domains(jobs, fetch=job_signals.fetch_text):
     """YC job pages link to a company page that lists the website (cached per company)."""
     cache = {}
     for job in jobs:
-        if job["board"] != "Y Combinator" or job["company"] in cache:
-            job["domain"] = cache.get(job["company"], "")
+        if job["board"] != "Y Combinator":
             continue
-        try:
-            job_signals.pause(fetch)
-            page_url = company_domains.yc_company_url(job["url"])
-            website = company_domains.website_from_yc_page(fetch(page_url)) if page_url else ""
-        except Exception:
-            website = ""
-        cache[job["company"]] = job["domain"] = domain_of(website)
+        if job["company"] not in cache:
+            try:
+                job_signals.pause(fetch)
+                page_url = company_domains.yc_company_url(job["url"])
+                website = company_domains.website_from_yc_page(fetch(page_url)) if page_url else ""
+            except Exception:
+                website = ""
+            cache[job["company"]] = domain_of(website)
+        job["domain"] = cache[job["company"]]
+
+
+def _norm_name(name):
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def lookup_domain(company):
+    """Domain of the suggestion whose name exactly matches the company, or "" (no guessing)."""
+    response = curl_requests.get("https://autocomplete.clearbit.com/v1/companies/suggest",
+                                 params={"query": company}, timeout=15)
+    response.raise_for_status()
+    wanted = _norm_name(company)
+    for hit in response.json():
+        if _norm_name(hit.get("name", "")) == wanted and hit.get("domain"):
+            return hit["domain"].lower()
+    return ""
+
+
+def fill_missing_domains(jobs, lookup=lookup_domain):
+    """Look up a domain by company name for jobs the board didn't give one (cached per company)."""
+    cache = {}
+    for job in jobs:
+        if job["domain"] or not job["company"]:
+            continue
+        if job["company"] not in cache:
+            try:
+                cache[job["company"]] = lookup(job["company"])
+            except Exception:  # a failed lookup just leaves the domain blank
+                cache[job["company"]] = ""
+            if lookup is lookup_domain:
+                time.sleep(0.2)
+        job["domain"] = cache[job["company"]]
 
 
 def domain_of(website):
@@ -146,36 +224,49 @@ def domain_of(website):
 # Running it
 # ---------------------------------------------------------------------------
 
-def run(config_path, out_path, boards, headed=False, now=None):
+def matches_icp(job, now):
+    """Search terms are broad, so title/description/location checks are job_filter.keep()."""
+    if not job_filter.keep(job):
+        return False
+    if job["date"] and max(0, (now - job["date"]).days) > job_filter.MAX_AGE_DAYS:
+        return False
+    return True
+
+
+def run(out_path, boards, now=None):
     now = now or datetime.now(timezone.utc)
-    with open(config_path, encoding="utf-8") as f:
-        rules = job_signals.compile_rules(json.load(f))
+    search = job_filter.SEARCH_KEYWORDS
 
     raw, errors = [], []
     if "hiringcafe" in boards:
-        jobs, errs = pull_hiringcafe(rules["title_keywords"], rules["max_age_days"], headed)
+        jobs, errs = pull_hiringcafe(search, job_filter.MAX_AGE_DAYS)
         raw += jobs
         errors += errs
     if "himalayas" in boards:
         jobs, errs = job_signals.pull_himalayas(
-            rules["title_keywords"], job_signals.fetch_text, rules["max_age_days"], now)
+            search, job_signals.fetch_text, job_filter.MAX_AGE_DAYS, now)
         raw += with_board(jobs, "Himalayas")
         errors += errs
     if "yc" in boards:
-        jobs, errs = job_signals.pull_yc(rules["yc_roles"], job_signals.fetch_text, now)
+        jobs, errs = job_signals.pull_yc(job_filter.YC_ROLES,job_signals.fetch_text, now)
         raw += with_board(jobs, "Y Combinator")
+        errors += errs
+    if "linkedin" in boards:
+        jobs, errs = pull_linkedin(search, job_filter.MAX_AGE_DAYS)
+        raw += jobs
         errors += errs
 
     rows, seen = [], set()
     for job in raw:
         if not job["url"] or job["url"] in seen:
             continue
-        if job_signals.match_job(job, rules, now):
+        if matches_icp(job, now):
             seen.add(job["url"])
             rows.append(job)
 
     if "yc" in boards:
         fill_yc_domains(rows)
+    fill_missing_domains(rows)
 
     with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
@@ -187,8 +278,7 @@ def run(config_path, out_path, boards, headed=False, now=None):
     for j in rows:
         by_board[j["board"]] = by_board.get(j["board"], 0) + 1
     print(f"Scraped {len(raw)} jobs, kept {len(rows)} that match the ICP: {by_board}")
-    print(f"Blank domains: {sum(1 for j in rows if not j['domain'])} "
-          "(fill them with company_domains.py)")
+    print(f"Blank domains: {sum(1 for j in rows if not j['domain'])} (no exact company-name match found)")
     print(f"Wrote {out_path}")
     for error in errors:
         print(f"  warning: {error}", file=sys.stderr)
@@ -197,18 +287,16 @@ def run(config_path, out_path, boards, headed=False, now=None):
 
 def main():
     parser = argparse.ArgumentParser(description="Scrape ICP-matching jobs from several boards.")
-    parser.add_argument("--config", default="icp_config.json")
     parser.add_argument("--out", default="board_jobs.csv")
     parser.add_argument("--boards", default=",".join(BOARDS),
                         help=f"comma-separated, from: {', '.join(BOARDS)}")
-    parser.add_argument("--headed", action="store_true", help="show the browser window")
     args = parser.parse_args()
 
     boards = [b.strip().lower() for b in args.boards.split(",") if b.strip()]
     unknown = [b for b in boards if b not in BOARDS]
     if unknown:
         parser.error(f"unknown board(s): {', '.join(unknown)}")
-    run(args.config, args.out, boards, args.headed)
+    run(args.out, boards)
 
 
 if __name__ == "__main__":

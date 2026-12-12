@@ -3,6 +3,13 @@
 
   "yc_roles": ["marketing", "operations", "sales-manager"],
 
+  "search_keywords": [
+    "revops", "revenue operations", "gtm", "go-to-market", "growth",
+    "marketing operations", "sales operations", "marketing automation",
+    "demand generation", "business operations", "martech", "crm",
+    "automation engineer", "lifecycle", "hubspot", "salesforce"
+  ],
+
   "title_include": [
     "revops", "revenue operations", "gtm", "go-to-market", "growth",
     "marketing operations", "marketing ops", "sales operations", "sales ops",

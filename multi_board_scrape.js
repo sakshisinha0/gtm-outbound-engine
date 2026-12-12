@@ -9,6 +9,7 @@
  *               The company domain comes straight from the job card.
  *   himalayas   Public API. No domain in the data, so that column is left blank.
  *   yc          Work at a Startup. The domain comes from the company's YC page.
+ *   linkedin    Public guest search (no login). No domain, so that column is left blank.
  *
  * Filtering (title include/exclude, locations, max age) follows the same rules as
  * job_signals.py. This file is self-contained: it needs Node 18+ and nothing else
@@ -32,7 +33,7 @@
 
 import fs from "node:fs";
 
-const BOARDS = ["hiringcafe", "himalayas", "yc"];
+const BOARDS = ["hiringcafe", "himalayas", "yc", "linkedin"];
 const CSV_COLUMNS = ["job board", "title", "company name", "job link", "company domain"];
 
 const USER_AGENT = "Mozilla/5.0 (compatible; job-signals-script/2.0)";
@@ -166,13 +167,30 @@ function normalizeHiringcafe(card) {
   };
 }
 
+/** Click "Verify you are human" once it appears (in the page or any iframe). If it never does, tick it by hand. */
+async function clickVerifyCheckbox(page) {
+  const selector = 'input[type="checkbox"][aria-label="Verify you are human"]';
+  const deadline = Date.now() + HIRINGCAFE_VERIFY_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    for (const frame of page.frames()) {
+      try {
+        await frame.click(selector, { timeout: 500 });
+        return;
+      } catch { /* not in this frame yet */ }
+    }
+    if (await page.$("[data-quick-job-card]")) return; // check cleared on its own
+    await page.waitForTimeout(500);
+  }
+}
+
 /** Cloudflare may show "Performing security verification": wait while the user ticks the box. */
 async function waitForCards(page) {
   const cards = "[data-quick-job-card]";
   try {
     await page.waitForSelector(cards, { timeout: HIRINGCAFE_CARD_TIMEOUT_MS });
   } catch {
-    console.log("HiringCafe is showing a security check. Tick the checkbox in the browser window...");
+    console.log("HiringCafe is showing a security check. Clicking the checkbox...");
+    await clickVerifyCheckbox(page);
     await page.waitForSelector(cards, { timeout: HIRINGCAFE_VERIFY_TIMEOUT_MS });
   }
 }
@@ -187,10 +205,10 @@ async function pullHiringcafe(keywords, maxAgeDays, headless = false) {
 
   const jobs = [];
   const errors = [];
-  // A persistent profile keeps Cloudflare's clearance, so the check is only needed once.
-  const browser = await chromium.launchPersistentContext(HIRINGCAFE_PROFILE_DIR, { headless });
+  // A fresh browser each run: the saved profile's window kept closing at the security check.
+  const browser = await chromium.launch({ headless });
   try {
-    const page = browser.pages()[0] ?? await browser.newPage();
+    const page = await (await browser.newContext()).newPage();
     for (const keyword of keywords) {
       try {
         await page.goto(hiringcafeUrl(keyword, maxAgeDays), {
@@ -314,6 +332,63 @@ async function pullYc(roles, fetcher, now) {
   return [jobs, errors];
 }
 
+// ---------------------------------------------------------------------------
+// Board: LinkedIn (public guest search, no login)
+// ---------------------------------------------------------------------------
+
+const LINKEDIN_PAGE_SIZE = 25;
+const LINKEDIN_MAX_PAGES = 2;
+
+function linkedinUrl(keyword, maxAgeDays, start) {
+  const query = new URLSearchParams({
+    keywords: keyword,
+    location: "Worldwide",
+    f_TPR: `r${maxAgeDays * 86400}`,
+    start: String(start),
+  });
+  return `https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?${query}`;
+}
+
+/** The guest endpoint returns an HTML fragment with one <li> per job. */
+function normalizeLinkedin(html) {
+  const text = (card, cls) => stripHtml(card.match(new RegExp(`class="[^"]*${cls}[^"]*"[^>]*>([\\s\\S]*?)</(?:h3|h4|span|a)>`))?.[1] ?? "");
+  return html.split("<li>").slice(1).map((card) => {
+    const href = card.match(/class="base-card__full-link[^"]*"[^>]*href="([^"]+)"/)?.[1]
+      ?? card.match(/href="([^"]+)"[^>]*class="base-card__full-link/)?.[1] ?? "";
+    return {
+      board: "LinkedIn",
+      company: text(card, "base-search-card__subtitle"),
+      title: text(card, "base-search-card__title"),
+      location: text(card, "job-search-card__location"),
+      workplace: "",
+      date: parseDate(card.match(/<time[^>]*datetime="([^"]+)"/)?.[1]),
+      url: unescapeHtml(href).split("?")[0],
+      domain: "",
+      description: "",
+    };
+  });
+}
+
+async function pullLinkedin(keywords, fetcher, maxAgeDays) {
+  const jobs = [];
+  const errors = [];
+  for (const keyword of keywords) {
+    for (let page = 0; page < LINKEDIN_MAX_PAGES; page++) {
+      let batch;
+      try {
+        await pause(fetcher);
+        batch = normalizeLinkedin(await fetcher(linkedinUrl(keyword, maxAgeDays, page * LINKEDIN_PAGE_SIZE)));
+      } catch (e) { // LinkedIn rate-limits with HTTP 429
+        errors.push(`linkedin '${keyword}' page ${page + 1}: ${e.message}`);
+        break;
+      }
+      if (!batch.length) break;
+      jobs.push(...batch);
+    }
+  }
+  return [jobs, errors];
+}
+
 /** https://www.ycombinator.com/companies/omnistrate/jobs/... -> .../companies/omnistrate */
 function ycCompanyUrl(jobUrl) {
   return jobUrl.match(/^https:\/\/www\.ycombinator\.com\/companies\/[^/?#]+/)?.[0] ?? "";
@@ -401,6 +476,7 @@ async function run(configPath, outPath, boards, headless = false, now = new Date
   if (boards.includes("hiringcafe")) collect(await pullHiringcafe(rules.titleKeywords, rules.maxAgeDays, headless));
   if (boards.includes("himalayas")) collect(await pullHimalayas(rules.titleKeywords, fetchText, rules.maxAgeDays, now));
   if (boards.includes("yc")) collect(await pullYc(rules.ycRoles, fetchText, now));
+  if (boards.includes("linkedin")) collect(await pullLinkedin(rules.titleKeywords, fetchText, rules.maxAgeDays));
 
   const rows = [];
   const seen = new Set();

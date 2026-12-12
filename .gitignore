@@ -1,4 +1,24 @@
 .hiringcafe-profile/
+.browser-profile/
 
 # secrets
 config.py
+.env
+.env.*
+*.key
+*.pem
+.claude/settings.local.json
+
+# virtual envs, deps, caches
+.venv/
+.venv-1/
+node_modules/
+__pycache__/
+*.pyc
+
+# scraper / browser debug output
+.playwright-mcp/
+
+# generated data (contains scraped / enriched company data)
+company_enrich.csv
+company_enrich_all.csv
